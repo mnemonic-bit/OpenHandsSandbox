@@ -1,0 +1,35 @@
+services:
+  docker-socket-policy:
+    image: ghcr.io/chainsafe/docker-socket-policy-rs:v0.6.0
+    restart: unless-stopped
+    command: >
+      --listen-socket=/run/docker-socket-policy/docker-socket-policy.sock
+      --docker-host=/var/run/docker.sock
+      --config-dir=/etc/docker-socket-policy/services
+      --log-file=/var/log/docker-socket-policy/audit.log
+      --listen-socket-group=2375
+    group_add:
+      - "2375"        # lets a non-root proxy user hand the socket to this group
+      # - "999"       # uncomment if the image runs non-root: GID of host "docker" group
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./policies:/etc/docker-socket-policy/services:ro
+      - dsp-socket:/run/docker-socket-policy
+      - dsp-logs:/var/log/docker-socket-policy
+
+  parent:
+    image: docker:28-cli          # replace with your actual app image
+    restart: unless-stopped
+    depends_on:
+      - docker-socket-policy
+    environment:
+      DOCKER_HOST: unix:///run/docker-socket-policy/docker-socket-policy.sock
+    group_add:
+      - "2375"                    # membership = permission to connect (socket is 0660)
+    volumes:
+      - dsp-socket:/run/docker-socket-policy
+    command: sleep infinity       # for interactive testing; remove for real use
+
+volumes:
+  dsp-socket:
+  dsp-logs:

@@ -1,0 +1,18 @@
+service_name: workload
+
+# Every image the parent is allowed to spawn. References are normalised
+# first (docker.io/library/alpine == alpine), and matching is on whole
+# path components, so "alpine" never matches "alpine-evil".
+allowed_image_prefixes:
+  - alpine
+  - busybox
+  # - your-registry.example.com/yourteam/
+
+container_config:
+  security_options:
+    - no-new-privileges:true
+
+volumes:
+  - host_path: /mnt/data/projects
+    container_path: /mnt/data/projects
+    read_write: true
