@@ -1,33 +1,39 @@
 services:
   docker-socket-policy:
     image: ghcr.io/chainsafe/docker-socket-policy-rs:v0.6.0
+    user: "65532:65532"
+    userns_mode: "${DSP_PROXY_USERNS:-}"
+    labels:
+      workload-policy.digest: "${DSP_POLICY_DIGEST:-checked-in}"
+    security_opt:
+      - "${DSP_PROXY_SECURITY_OPT:-no-new-privileges:true}"
     restart: unless-stopped
     command: >
       --listen-socket=/run/docker-socket-policy/docker-socket-policy.sock
       --docker-host=/var/run/docker.sock
       --config-dir=/etc/docker-socket-policy/services
       --log-file=/var/log/docker-socket-policy/audit.log
-      --listen-socket-group=2375
+      --listen-socket-group=${DSP_SOCKET_GROUP:-2375}
     group_add:
-      - "2375"        # lets a non-root proxy user hand the socket to this group
-      # - "999"       # uncomment if the image runs non-root: GID of host "docker" group
+      - "${DSP_SOCKET_GROUP:-2375}"
+      - "${DSP_ENGINE_GROUP:-65532}"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ./policies:/etc/docker-socket-policy/services:ro
-      - dsp-socket:/run/docker-socket-policy
-      - dsp-logs:/var/log/docker-socket-policy
+      - "${DSP_ENGINE_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro"
+      - "${DSP_POLICY_DIR:-./policies}:/etc/docker-socket-policy/services:ro"
+      - "${DSP_SOCKET_STORAGE:-dsp-socket}:/run/docker-socket-policy"
+      - "${DSP_LOG_STORAGE:-dsp-logs}:/var/log/docker-socket-policy"
 
   parent:
-    image: docker:28-cli          # replace with your actual app image
+    image: docker.io/library/docker:28-cli
     restart: unless-stopped
     depends_on:
       - docker-socket-policy
     environment:
       DOCKER_HOST: unix:///run/docker-socket-policy/docker-socket-policy.sock
     group_add:
-      - "2375"                    # membership = permission to connect (socket is 0660)
+      - "${DSP_SOCKET_GROUP:-2375}"
     volumes:
-      - dsp-socket:/run/docker-socket-policy
+      - "${DSP_SOCKET_STORAGE:-dsp-socket}:/run/docker-socket-policy:${DSP_PARENT_MOUNT_MODE:-ro}"
     command: sleep infinity       # for interactive testing; remove for real use
 
 volumes:
