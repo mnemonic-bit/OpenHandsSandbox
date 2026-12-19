@@ -24,10 +24,10 @@ The policy proxy is the only service with the host's `/var/run/docker.sock` moun
 
 ## Verification
 
-Run the [Python integration test](../tests/test_docker_out_of_docker.py) from the repository root on a Linux host with Python 3, Docker Engine listening on `/var/run/docker.sock`, and Docker Compose v2. The account running the test needs access to that socket. Create `/mnt/data/projects` on the host before running the test, allow access to the configured image registries, and ensure the container name `workload` is available on that daemon.
+Run the [Rust workload policy test](../src/tests.rs) from the repository root on a Linux host with Docker Engine listening on `/var/run/docker.sock` and Docker Compose v2. The account running the test needs access to that socket. Create `/mnt/data/projects` on the host before running the test, allow access to the configured image registries, and ensure the container name `workload` is available on that daemon.
 
 ```sh
-python3 -m unittest discover -s tests -v
+cargo test --locked workload_policy_acceptance -- --ignored
 ```
 
 The suite creates a disposable Compose project, starts only the normal workload, and removes its own containers and project volumes. An unexpected acceptance of a disallowed create request leaves a stopped container for cleanup.

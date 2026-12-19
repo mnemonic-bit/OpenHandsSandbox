@@ -16,7 +16,7 @@
 ```sh
 docker compose config --quiet
 podman build --target test proxy
-TEST_ROOTLESS_ENGINE=podman python3 -m unittest discover -s tests -v
+TEST_ROOTLESS_ENGINE=podman cargo test --locked -- --ignored
 ```
 
 The Canvas test starts the stack, checks the UI over HTTP, creates a conversation without making an LLM request, verifies its runtime is on the expected network with no published ports, releases it through Agent Server, and checks the proxy audit log for create, start and stop. It does not verify a model turn or render the browser UI.
