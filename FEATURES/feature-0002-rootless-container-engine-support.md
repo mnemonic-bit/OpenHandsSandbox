@@ -40,7 +40,7 @@ Use the same end-to-end suite with either engine. The suite uses the selected en
 
 ## Release verification
 
-Record an end-to-end pass on a clean rootless Linux environment, including the engine and Compose provider versions. The first release requires a recorded rootless Podman pass. Claim Docker support after a recorded rootless Docker pass against the same criteria. Rootful runs can help diagnose problems. CI automation is deferred.
+Record an end-to-end pass on a clean rootless Linux environment, including the engine and Compose provider versions. The first release requires a recorded rootless Podman pass. Claim Docker support after a recorded rootless Docker pass against the same criteria. Rootful runs can help diagnose problems. CI builds and unit-tests the Rust binaries; the engine-dependent acceptance suite is run separately.
 
 On 2026-12-04, all seven tests passed on Debian 12 x86-64 with rootless Podman 4.3.1, Netavark 1.4.0, and Podman Compose 1.6.0. The suite started with an empty container list and pulled the parent and workload images. The published v0.6.0 proxy image was preloaded by its GitHub-listed digest because the sandbox clock prevented normal GHCR certificate validation. Docker Compose v2.40.3 passed configuration validation. Rootless Docker end-to-end verification is pending. [Published proxy image](https://github.com/orgs/ChainSafe/packages/container/docker-socket-policy-rs/1388801300?tag=v0.6.0)
 
@@ -51,7 +51,7 @@ Start the selected engine's API service, then run the suite as the same unprivil
 ```sh
 podman version
 podman-compose --version
-TEST_ROOTLESS_ENGINE=podman python3 -m unittest discover -s tests -v
+TEST_ROOTLESS_ENGINE=podman cargo test --locked -- --ignored
 ```
 
-For Docker, record `docker version` and `docker compose version` and set `TEST_ROOTLESS_ENGINE=docker`. Set `TEST_ENGINE_SOCKET` for a custom engine socket. Run the suite against a daemon where the workload name `workload` is available.
+For Docker, record `docker version` and `docker compose version` and run `TEST_ROOTLESS_ENGINE=docker cargo test --locked workload_policy_acceptance -- --ignored`. Canvas still requires Podman. Set `TEST_ENGINE_SOCKET` for a custom engine socket. Run the suite against a daemon where the workload name `workload` is available.

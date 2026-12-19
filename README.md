@@ -4,18 +4,20 @@ Run **Agent Canvas**, the official OpenHands web UI, on rootless Podman. The Can
 
 ## Install and run
 
-On Linux, install Python 3.10+, rootless Podman with Netavark (tested with Podman 5.8.11), and Podman Compose (tested with 1.6.0). Enable the engine socket as the same unprivileged user who will run OpenHandsSandbox:
+On Linux, install rootless Podman with Netavark (tested with Podman 5.8.11) and Podman Compose (tested with 1.6.0). On macOS or Windows, run the stack in a Linux VM or WSL, respectively. To build from a checkout, install Rust 1.89 or newer. Enable the engine socket as the same unprivileged user who will run OpenHandsSandbox:
 
 ```sh
 systemctl --user enable --now podman.socket
-pipx install .
+cargo install --locked --path .
 openhands-sandbox up
 openhands-sandbox status
 openhands-sandbox logs
 openhands-sandbox down
 ```
 
-From a checkout, you can also run `python3 launch.py up` (or `down`, `status`, `logs`) with PyYAML installed. The launcher builds missing local images, waits for Canvas and Agent Server, and prints the URL (default: <http://127.0.0.1:3000/canvas/>). Set `OPENHANDS_PORT` to change the port. For a custom engine socket, project name, or state location, use `--engine-socket`, `--project-name`, or `--state-dir`; repeat those options for subsequent commands.
+From a checkout, you can also run `cargo run --locked -- up` (or `down`, `status`, `logs`). The binary bundles the Compose files, policies, and image build contexts, so the installed command works outside the checkout. It builds missing local images, waits for Canvas and Agent Server, and prints the URL (default: <http://127.0.0.1:3000/canvas/>). Set `OPENHANDS_PORT` to change the port. For a custom engine socket, project name, or state location, use `--engine-socket`, `--project-name`, or `--state-dir`; repeat those options for subsequent commands.
+
+The [Rust builds workflow](.github/workflows/rust.yml) uploads release binaries for Linux, macOS, and Windows. The Unix policy proxy is built for Linux and macOS; the Windows launcher supports CLI help and directs operators to WSL for running the stack.
 
 The workspace defaults to `~/openhands-workspace` and is created on first launch. Use `--workload-data` to select another user-owned directory, separate from the project state. New default conversation workspaces are individual directories under that root. Canvas session keys, conversation state and proxy audit logs persist under `${XDG_STATE_HOME:-$HOME/.local/state}/openhands-sandbox/podman/<project>` across `down`. If Canvas prompts for its local session key, read it from `canvas/agent-canvas/api-key.txt` under that project directory. Do not share the key. Configure a model provider in Canvas to run an agent turn.
 

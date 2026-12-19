@@ -1,0 +1,59 @@
+name: Rust builds
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release --bins
+
+      - name: Build and test the patched Unix policy proxy
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          proxy_source="$RUNNER_TEMP/policy-proxy"
+          mkdir -p "$proxy_source"
+          curl --fail --silent --show-error --location \
+            https://codeload.github.com/ChainSafe/docker-socket-policy/tar.gz/427070d7acf87c8f6d8467c2e978f227d43b3c6b \
+            -o "$proxy_source/source.tar.gz"
+          echo "0c5e9aae2e88cbbd58bf8f0558509d6cd9254e8f2f2f1d9d526a24ccd8db8337  $proxy_source/source.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$proxy_source/source.tar.gz" -C "$proxy_source" --strip-components=1
+          patch -d "$proxy_source" -p1 < proxy/0001-reserve-runtime-container-names.patch
+          proxy_test_tmp=$(mktemp -d /tmp/openhands-proxy.XXXXXX)
+          trap 'rm -rf "$proxy_test_tmp"' EXIT
+          TMPDIR="$proxy_test_tmp" cargo test --locked --manifest-path "$proxy_source/rs/Cargo.toml"
+          cargo build --locked --release --bins --manifest-path "$proxy_source/rs/Cargo.toml"
+          cp "$proxy_source/rs/target/release/docker-socket-policy" target/release/
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'Windows'
+        with:
+          name: rust-binaries-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            target/release/openhands-sandbox
+            target/release/docker-socket-policy
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: rust-binaries-${{ matrix.os }}
+          if-no-files-found: error
+          path: target/release/openhands-sandbox.exe
