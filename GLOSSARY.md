@@ -6,7 +6,19 @@ A parent launches workloads through a policy proxy that governs which images and
 
 **Parent**
 
-The application that requests the creation of workload containers.
+The application that requests the creation of workload containers. In the OpenHandsSandbox stack, this is the container running Agent Canvas and the coordinating Agent Server.
+
+**Agent Canvas**
+
+The official OpenHands web UI.
+
+**Agent Server**
+
+The backend that serves the conversation API. The parent runs an Agent Server that coordinates conversation runtimes, each of which runs its own Agent Server.
+
+**Conversation runtime**
+
+A sibling workload that executes one OpenHands conversation with its own workspace and persistent runtime data. It joins the parent's dedicated runtime network but receives neither engine socket.
 
 **Workload**
 
@@ -38,8 +50,8 @@ The Unix socket provided by the policy proxy for the parent's Docker API request
 
 **Project storage**
 
-The stack's storage for the proxy socket and audit logs.
+The stack's storage for the proxy socket, audit logs, Canvas settings and conversation state.
 
 **Workload data directory**
 
-The user-owned host directory selected by the operator and approved by the workload policy for read-write access from workloads.
+The user-owned host directory selected by the operator. For Canvas it defaults to `~/openhands-workspace`; the runtime policy allows approved subpaths, not the entire directory.

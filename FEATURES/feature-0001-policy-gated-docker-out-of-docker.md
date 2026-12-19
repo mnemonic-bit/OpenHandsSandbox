@@ -2,6 +2,8 @@
 
 ## Goal
 
+This feature describes the exact-name, exact-mount regression fixture in [tests/policy-compose.yml](../tests/policy-compose.yml). The main stack runs Agent Canvas with the opt-in runtime policy described in [Feature 0003](feature-0003-agent-canvas.md).
+
 An application running in the `parent` container can start workload containers on the same Docker Engine and host. Workloads are siblings of the parent. The host daemon handles their creation and lifecycle.
 
 ## Socket boundary
