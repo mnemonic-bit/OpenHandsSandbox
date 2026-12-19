@@ -1,0 +1,526 @@
+diff --git a/rs/src/handler.rs b/rs/src/handler.rs
+index 6b78240..d6a6bb5 100644
+--- a/rs/src/handler.rs
++++ b/rs/src/handler.rs
+@@ -1,5 +1,6 @@
+ use crate::audit::AuditLogger;
+ use crate::middleware::Chain;
++use crate::policy::{check_image_tag, matches_image_prefix, parse_image_ref};
+ use crate::proxy::{Action, RouteResult, Router};
+ use crate::transport::Transport;
+ use crate::transport::TransportError;
+@@ -210,14 +211,15 @@ impl Handler {
+             Ok(c) => c.to_bytes(),
+             Err(_) => return cannot_resolve("unreadable inspect response".into()),
+         };
+-        let name = serde_json::from_slice::<serde_json::Value>(&body)
+-            .ok()
+-            .and_then(|v| v.get("Name").and_then(|n| n.as_str()).map(str::to_string))
+-            .filter(|n| !n.is_empty());
++        let inspected: serde_json::Value = match serde_json::from_slice(&body) {
++            Ok(value) => value,
++            Err(_) => return cannot_resolve("unreadable inspect response".into()),
++        };
++        let name = inspected["Name"].as_str().filter(|n| !n.is_empty());
+         let Some(name) = name else {
+             return cannot_resolve("unreadable inspect response".into());
+         };
+-        let name = name.strip_prefix('/').unwrap_or(&name).to_string();
++        let name = name.strip_prefix('/').unwrap_or(name).to_string();
+ 
+         let covering = self.router.manager().covering(&name);
+         if covering.is_empty() {
+@@ -228,6 +230,15 @@ impl Handler {
+         } else {
+             None
+         };
++        if let Some(policy) = policy.as_ref().filter(|p| p.container_name_prefix.is_some()) {
++            let owned = inspected["Config"]["Image"].as_str()
++                .and_then(|image| parse_image_ref(image).ok())
++                .is_some_and(|image| matches_image_prefix(&image.name, &policy.allowed_image_prefixes)
++                    && check_image_tag(policy, &image).is_ok());
++            if !owned {
++                return not_managed(Some(name));
++            }
++        }
+         RouteResult {
+             action: Action::Allow,
+             service: policy.as_ref().map(|p| p.service_name.clone()),
+@@ -340,6 +351,8 @@ mod tests {
+             Policy {
+                 service_name: "svc".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: vec!["alpine".into()],
+@@ -436,6 +449,8 @@ mod tests {
+             Policy {
+                 service_name: "svc".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: vec!["alpine".into()],
+@@ -494,6 +509,8 @@ mod tests {
+             Policy {
+                 service_name: "svc".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: vec!["alpine".into()],
+@@ -955,7 +972,11 @@ mod tests {
+                     Some(name) => Response::builder()
+                         .status(StatusCode::OK)
+                         .body(Full::new(Bytes::from(
+-                            serde_json::json!({"Id": "4f6e1d2c9a7b", "Name": format!("/{name}")}).to_string(),
++                            serde_json::json!({
++                                "Id": "4f6e1d2c9a7b",
++                                "Name": format!("/{name}"),
++                                "Config": {"Image": if name == "runtime-foreign" {"alpine:3"} else {"example/runtime:1"}}
++                            }).to_string(),
+                         )))
+                         .unwrap(),
+                     None => Response::builder()
+@@ -985,6 +1006,8 @@ mod tests {
+             (BEACON_ID, "beacon"),
+             (&BEACON_ID[..12], "beacon"),
+             ("dsp-monitoring", "dsp-monitoring"),
++            ("runtime-owned", "runtime-owned"),
++            ("runtime-foreign", "runtime-foreign"),
+             (MONITORING_ID, "dsp-monitoring"),
+             (&MONITORING_ID[..12], "dsp-monitoring"),
+         ]
+@@ -1037,6 +1060,20 @@ mod tests {
+         (status, String::from_utf8_lossy(&body).into_owned())
+     }
+ 
++    #[tokio::test]
++    async fn prefixed_lifecycle_requires_matching_inspected_image() {
++        let files = [("runtime.yaml", "service_name: runtime\ncontainer_name_prefix: runtime-\nallowed_image_prefixes: [example/runtime]\nimage_tag_pattern: '^1$'\n")];
++        let (handler, daemon) = make_daemon_handler(&files, None);
++        assert_eq!(send(&handler, "POST", "/containers/runtime-owned/start", "").await.0, StatusCode::NO_CONTENT);
++        assert_eq!(send(&handler, "POST", "/containers/runtime-foreign/stop", "").await.0, StatusCode::FORBIDDEN);
++        assert_eq!(send(&handler, "POST", "/containers/create?name=runtime-owned", r#"{"Image":"example/runtime"}"#).await.0, StatusCode::FORBIDDEN);
++        assert_eq!(*daemon.requests.lock().unwrap(), [
++            "GET /containers/runtime-owned/json", "POST /containers/runtime-owned/start",
++            "GET /containers/runtime-foreign/json",
++        ]);
++        std::fs::remove_file(daemon.log_path).unwrap();
++    }
++
+     /// The handler half of #86: a lifecycle action or DELETE is forwarded
+     /// only if its target is a container a policy covers. A name, full ID or
+     /// short ID is resolved with GET /containers/{id}/json. Before #86 every
+diff --git a/rs/src/middleware.rs b/rs/src/middleware.rs
+index a06cc6e..4ae9bc5 100644
+--- a/rs/src/middleware.rs
++++ b/rs/src/middleware.rs
+@@ -155,6 +155,52 @@ fn find_volume<'a>(host_path: &str, policy: &'a Policy) -> Option<&'a crate::pol
+     policy.volumes.as_ref()?.iter().find(|v| v.host_path == host_path)
+ }
+ 
++fn bind_access(source: &str, policy: &Policy) -> Option<bool> {
++    use std::path::{Component, Path};
++    if let Some(runtime) = &policy.runtime {
++        let path = Path::new(source);
++        if !path.is_absolute() || source.split('/').any(|part| part == "." || part == "..")
++            || path.components().any(|part| matches!(part, Component::ParentDir))
++        {
++            return None;
++        }
++        let canonical = path.canonicalize().ok()?;
++        if canonical.to_str()? != source {
++            return None;
++        }
++        return runtime.bind_roots.iter().any(|root| {
++            canonical != Path::new(root) && canonical.starts_with(root)
++        }).then_some(true);
++    }
++    find_volume(source, policy).map(|volume| volume.read_write)
++}
++
++#[cfg(test)]
++#[test]
++fn runtime_bind_only_accepts_canonical_descendants() {
++    use std::os::unix::fs::symlink;
++    let directory = std::env::temp_dir().join(format!("dsp-bind-check-{}", std::process::id()));
++    let root = directory.join("workspace");
++    let child = root.join("child");
++    let sibling = directory.join("workspace-other");
++    std::fs::create_dir_all(&child).unwrap();
++    std::fs::create_dir(&sibling).unwrap();
++    symlink(&sibling, root.join("escape")).unwrap();
++    let yaml = format!(
++        "service_name: runtime\ncontainer_name_prefix: runtime-\nallowed_image_prefixes: [alpine]\ncontainer_config: {{network_mode: private-runtime}}\nruntime: {{bind_roots: ['{}']}}\n",
++        root.display()
++    );
++    let manager = crate::policy::tests::load_dir(&[("runtime.yaml", &yaml)]).unwrap();
++    let policy = manager.get("runtime").unwrap();
++    assert_eq!(bind_access(child.to_str().unwrap(), policy), Some(true));
++    for rejected in [&root, &sibling, &root.join("escape"), &child.join("../child")] {
++        assert_eq!(bind_access(rejected.to_str().unwrap(), policy), None);
++    }
++    std::fs::remove_dir_all(directory).unwrap();
++}
++
++const RUNTIME_USERNS: &str = "keep-id:uid=10001,gid=10001";
++
+ fn check_binds(raw: Option<&serde_json::Value>, policy: &Policy) -> std::result::Result<(), String> {
+     let raw = match raw {
+         None | Some(serde_json::Value::Null) => return Ok(()),
+@@ -177,7 +223,7 @@ fn check_binds(raw: Option<&serde_json::Value>, policy: &Policy) -> std::result:
+             ));
+         }
+         let host_path = parts[0];
+-        let vol = find_volume(host_path, policy).ok_or_else(|| {
++        let read_write = bind_access(host_path, policy).ok_or_else(|| {
+             format!(
+                 "volume mount {:?} is not in the whitelist for service {}",
+                 host_path, policy.service_name
+@@ -196,7 +242,10 @@ fn check_binds(raw: Option<&serde_json::Value>, policy: &Policy) -> std::result:
+                 ));
+             }
+         }
+-        if !vol.read_write && (!opts.contains(&"ro") || opts.contains(&"rw")) {
++        if policy.runtime.is_some() && opts.iter().any(|opt| !matches!(*opt, "ro" | "rw" | "rprivate" | "private")) {
++            return Err(format!("bind options are not allowed for runtime service {}", policy.service_name));
++        }
++        if !read_write && (!opts.contains(&"ro") || opts.contains(&"rw")) {
+             return Err(format!(
+                 "volume mount {:?} must be read-only (:ro) for service {}",
+                 host_path, policy.service_name
+@@ -258,14 +307,14 @@ fn check_mount(mount: &JsonObject, policy: &Policy) -> std::result::Result<(), S
+             Ok(())
+         }
+         "bind" => {
+-            let vol = find_volume(source, policy).ok_or_else(|| {
++            let allowed_write = bind_access(source, policy).ok_or_else(|| {
+                 format!(
+                     "mount source {:?} is not in the whitelist for service {}",
+                     source, policy.service_name
+                 )
+             })?;
+             let read_only = mount.get("ReadOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+-            if !vol.read_write && !read_only {
++            if !allowed_write && !read_only {
+                 return Err(format!(
+                     "mount of {:?} must be read-only (ReadOnly: true) for service {}",
+                     source, policy.service_name
+@@ -685,6 +734,12 @@ impl Gate for HostConfigGate {
+         for key in sorted_keys(hc.keys()) {
+             let value = &hc[key.as_str()];
+             match key.as_str() {
++                "UsernsMode" if policy.runtime.is_some() && value.as_str() == Some(RUNTIME_USERNS) => {}
++                "PortBindings" | "PublishAllPorts" | "ExtraHosts" | "Tmpfs" | "Dns" | "DnsSearch" | "DnsOptions"
++                    if policy.runtime.is_some() && !is_zero_value(value) =>
++                {
++                    return Err(format!("HostConfig.{} is not allowed for runtime service {}", key, policy.service_name));
++                }
+                 // MountSourceGate.
+                 "Binds" | "Mounts" => {}
+                 k if HOST_CONFIG_ANY_VALUE.contains(&k) => {}
+@@ -970,6 +1025,11 @@ impl Mutator for ContainerConfigMutator {
+             None => return,
+         };
+         hc.insert("Privileged".to_string(), serde_json::Value::Bool(false));
++        if policy.runtime.is_some() {
++            hc.insert("UsernsMode".to_string(), RUNTIME_USERNS.into());
++            hc.insert("CapDrop".to_string(), serde_json::json!(["ALL"]));
++            hc.insert("SecurityOpt".to_string(), serde_json::json!(["no-new-privileges:true"]));
++        }
+ 
+         let cc = match &policy.container_config {
+             Some(c) => c,
+@@ -1007,6 +1067,14 @@ impl Mutator for ContainerConfigMutator {
+         }
+         if let Some(mode) = forced_network_mode(policy) {
+             force_endpoints(mode, body);
++            if policy.runtime.is_some() {
++                if let Some(entry) = body.get_mut("NetworkingConfig")
++                    .and_then(|network| network.get_mut("EndpointsConfig"))
++                    .and_then(|endpoints| endpoints.get_mut(mode))
++                {
++                    *entry = serde_json::json!({});
++                }
++            }
+         }
+     }
+ }
+@@ -1015,6 +1083,8 @@ fn make_policy(name: &str, prefixes: Vec<&str>) -> Policy {
+     Policy {
+         service_name: name.to_string(),
+         container_names: None,
++        container_name_prefix: None,
++        runtime: None,
+         user_id: None,
+         group_id: None,
+         allowed_image_prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
+diff --git a/rs/src/policy.rs b/rs/src/policy.rs
+index cc064a6..86e52de 100644
+--- a/rs/src/policy.rs
++++ b/rs/src/policy.rs
+@@ -6,6 +6,8 @@ use std::sync::OnceLock;
+ pub struct Policy {
+     pub service_name: String,
+     pub container_names: Option<Vec<String>>,
++    pub container_name_prefix: Option<String>,
++    pub runtime: Option<RuntimePolicy>,
+     pub user_id: Option<String>,
+     pub group_id: Option<String>,
+     pub allowed_image_prefixes: Vec<String>,
+@@ -22,22 +24,30 @@ pub struct Policy {
+ }
+ 
+ impl Policy {
++    pub fn prefixed_name(&self, name: &str) -> bool {
++        self.container_name_prefix
++            .as_deref()
++            .is_some_and(|prefix| name.len() > prefix.len() && name.starts_with(prefix) && valid_container_name(name))
++    }
++
+     /// The container names the policy manages: its container_names, or its
+     /// service_name when container_names is unset (#85, #86). Lifecycle
+     /// actions and DELETE are forwarded only for covered names.
+     pub fn covered_names(&self) -> Vec<&str> {
+-        match &self.container_names {
+-            Some(names) => names.iter().map(|s| s.as_str()).collect(),
+-            None => vec![self.service_name.as_str()],
++        match (&self.container_names, &self.container_name_prefix) {
++            (Some(names), _) => names.iter().map(|s| s.as_str()).collect(),
++            (None, Some(_)) => vec![],
++            (None, None) => vec![self.service_name.as_str()],
+         }
+     }
+ 
+     /// Whether a create named `name` may use the policy: a policy without
+     /// container_names accepts any name, including none (#85).
+     pub fn accepts_name(&self, name: &str) -> bool {
+-        match &self.container_names {
+-            Some(names) => names.iter().any(|n| n == name),
+-            None => true,
++        match (&self.container_names, &self.container_name_prefix) {
++            (Some(names), _) => names.iter().any(|n| n == name),
++            (None, Some(_)) => self.prefixed_name(name),
++            (None, None) => true,
+         }
+     }
+ }
+@@ -149,6 +159,11 @@ pub struct Volume {
+     pub read_write: bool,
+ }
+ 
++#[derive(Debug, Clone, Deserialize)]
++pub struct RuntimePolicy {
++    pub bind_roots: Vec<String>,
++}
++
+ #[derive(Debug, Clone, Deserialize)]
+ pub struct FlagRule {
+     pub flag: String,
+@@ -221,6 +236,29 @@ impl Manager {
+                     .into());
+                 }
+             }
++            if let Some(prefix) = &policy.container_name_prefix {
++                if policy.container_names.is_some() || !valid_container_name(prefix) || !prefix.ends_with('-') {
++                    return Err(format!(
++                        "policy file {}: container_name_prefix must be a valid name ending in '-' and cannot be combined with container_names",
++                        file
++                    ).into());
++                }
++            }
++            if let Some(runtime) = &policy.runtime {
++                let network = policy.container_config.as_ref()
++                    .and_then(|config| config.network_mode.as_deref());
++                if policy.container_name_prefix.is_none()
++                    || !network.is_some_and(|name| valid_container_name(name)
++                        && !matches!(name, "host" | "bridge" | "default" | "none" | "private" | "slirp4netns" | "pasta" | "podman"))
++                    || runtime.bind_roots.is_empty()
++                    || runtime.bind_roots.iter().any(|root| {
++                        root == "/" || !root.starts_with('/') ||
++                            std::fs::canonicalize(root).ok().and_then(|path| path.into_os_string().into_string().ok()).as_ref() != Some(root)
++                    })
++                {
++                    return Err(format!("policy file {}: runtime requires a name prefix, a dedicated network and canonical bind roots", file).into());
++                }
++            }
+             if let Some(cc) = policy.container_config.as_mut() {
+                 check_group_add(&file, cc.group_add.as_deref().unwrap_or_default())?;
+                 // An empty group_add is the same as an unset one.
+@@ -266,16 +304,26 @@ impl Manager {
+         let ordered: Vec<&Policy> = self.policies_by_name.values().collect();
+         for (i, a) in ordered.iter().enumerate() {
+             for b in &ordered[i + 1..] {
++                for (prefixed, other) in [(*a, *b), (*b, *a)] {
++                    if let Some(prefix) = prefixed.container_name_prefix.as_deref() {
++                        if other.covered_names().iter().any(|name| prefixed.prefixed_name(name))
++                            || other.container_name_prefix.as_deref().is_some_and(|other| other.starts_with(prefix))
++                        {
++                            return Err(format!("overlapping container namespace for services {:?} and {:?}", a.service_name, b.service_name));
++                        }
++                    }
++                }
+                 let Some((pa, pb)) = overlapping_prefixes(&a.allowed_image_prefixes, &b.allowed_image_prefixes) else {
+                     continue;
+                 };
+-                let reason = match (&a.container_names, &b.container_names) {
+-                    (None, _) => format!("{:?} has no container_names", a.service_name),
+-                    (_, None) => format!("{:?} has no container_names", b.service_name),
+-                    (Some(an), Some(bn)) => match an.iter().filter(|n| bn.contains(n)).min() {
++                let reason = match (&a.container_names, &b.container_names, &a.container_name_prefix, &b.container_name_prefix) {
++                    (None, _, None, _) => format!("{:?} has no container_names", a.service_name),
++                    (_, None, _, None) => format!("{:?} has no container_names", b.service_name),
++                    (Some(an), Some(bn), _, _) => match an.iter().filter(|n| bn.contains(n)).min() {
+                         Some(shared) => format!("both accept container name {:?}", shared),
+                         None => continue,
+                     },
++                    _ => continue,
+                 };
+                 return Err(format!(
+                     "conflicting policies {:?} ({}) and {:?} ({}): image prefixes {:?} and {:?} overlap and {}",
+@@ -318,6 +366,12 @@ impl Manager {
+     /// text is the deny message (#85).
+     pub fn select_for_create(&self, image_ref: &str, name: &str) -> Result<&Policy, String> {
+         let image_name = parse_image_ref(image_ref)?.name;
++        if let Some(owner) = self.policies_by_name.values().find(|p| p.prefixed_name(name)) {
++            if matches_image_prefix(&image_name, &owner.allowed_image_prefixes) {
++                return Ok(owner);
++            }
++            return Err(format!("container name {} is reserved for service {}", name, owner.service_name));
++        }
+         let matching = self.matching_image(&image_name);
+         let candidates: Vec<&Policy> = matching.iter().copied().filter(|p| p.accepts_name(name)).collect();
+         match candidates.as_slice() {
+@@ -345,7 +399,7 @@ impl Manager {
+     pub fn covering(&self, name: &str) -> Vec<&Policy> {
+         self.policies_by_name
+             .values()
+-            .filter(|p| p.covered_names().contains(&name))
++            .filter(|p| p.prefixed_name(name) || p.covered_names().contains(&name))
+             .collect()
+     }
+ 
+@@ -489,6 +543,11 @@ pub fn matches_image_prefix(name: &str, prefixes: &[String]) -> bool {
+ /// must be allowed and well-formed, the tag must match `image_tag_pattern`.
+ /// Shared by the registry gate (create) and the router (pull, #83).
+ pub fn check_image_tag(policy: &Policy, r: &ImageRef) -> Result<(), String> {
++    if policy.container_name_prefix.is_some() && policy.image_tag_pattern.is_some()
++        && r.tag.is_empty() && r.digest.is_empty()
++    {
++        return Err(format!("explicit image tag required for service {}", policy.service_name));
++    }
+     if !r.digest.is_empty() {
+         if r.digest.len() > 128 {
+             return Err("image tag/digest exceeds 128 characters".into());
+@@ -683,6 +742,8 @@ denied_flags:
+             Policy {
+                 service_name: "svc1".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: vec!["alpine".into()],
+@@ -711,6 +772,8 @@ denied_flags:
+             Policy {
+                 service_name: "svc1".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: vec!["alpine".into()],
+@@ -739,6 +802,8 @@ denied_flags:
+             Policy {
+                 service_name: "svc1".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: vec!["myregistry.io/team".into()],
+@@ -773,6 +838,8 @@ denied_flags:
+             Policy {
+                 service_name: "svc1".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: vec!["alpine".into()],
+@@ -800,6 +867,8 @@ denied_flags:
+             Policy {
+                 service_name: "a".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: vec!["img".into()],
+@@ -819,6 +888,8 @@ denied_flags:
+             Policy {
+                 service_name: "b".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: vec!["img".into()],
+@@ -907,6 +978,8 @@ value_pattern: ^\d+[kmg]$
+         Policy {
+             service_name: service.into(),
+             container_names: names.map(|n| n.iter().map(|s| s.to_string()).collect()),
++            container_name_prefix: None,
++            runtime: None,
+             user_id: None,
+             group_id: None,
+             allowed_image_prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
+@@ -926,6 +999,21 @@ value_pattern: ^\d+[kmg]$
+         Manager::from_map(policies.into_iter().map(|p| (p.service_name.clone(), p)).collect())
+     }
+ 
++    #[test]
++    fn runtime_prefix_reserves_create_and_lifecycle_namespace() {
++        let runtime = ("runtime.yaml", "service_name: runtime\ncontainer_name_prefix: project-runtime-\nallowed_image_prefixes: [example/runtime]\n");
++        let base = ("base.yaml", "service_name: base\nallowed_image_prefixes: [alpine]\n");
++        let manager = load_dir(&[runtime, base]).unwrap();
++        assert!(manager.select_for_create("example/runtime:1", "").is_err());
++        assert!(manager.select_for_create("example/runtime:1", "project-runtime-").is_err());
++        assert!(manager.select_for_create("alpine:3", "project-runtime-123").is_err());
++        assert_eq!(manager.select_for_create("example/runtime:1", "project-runtime-123").unwrap().service_name, "runtime");
++        assert_eq!(manager.covering("project-runtime-123")[0].service_name, "runtime");
++        assert!(manager.covering("runtime").is_empty());
++        let shadow = ("shadow.yaml", "service_name: shadow\nallowed_image_prefixes: [alpine]\ncontainer_names: [project-runtime-123]\n");
++        assert!(load_dir(&[runtime, shadow]).is_err());
++    }
++
+     /// The cross-language parity guard for the #85 load-time checks. Two
+     /// policies conflict when their image prefixes share a namespace and one
+     /// has no container_names or their container_names intersect. Before #85
+diff --git a/rs/src/proxy.rs b/rs/src/proxy.rs
+index 61062b7..3153491 100644
+--- a/rs/src/proxy.rs
++++ b/rs/src/proxy.rs
+@@ -184,7 +184,7 @@ impl Router {
+     fn route_by_name(&self, name: &str) -> RouteResult {
+         let covering = self.manager.covering(name);
+         match covering.as_slice() {
+-            [policy] if !could_be_id(name) => RouteResult {
++            [policy] if policy.container_name_prefix.is_none() && !could_be_id(name) => RouteResult {
+                 action: Action::Allow,
+                 service: Some(policy.service_name.clone()),
+                 policy: Some((*policy).clone()),
+@@ -467,6 +467,8 @@ mod tests {
+             Policy {
+                 service_name: "myservice".into(),
+                 container_names: None,
++                container_name_prefix: None,
++                runtime: None,
+                 user_id: None,
+                 group_id: None,
+                 allowed_image_prefixes: prefixes.iter().map(|s| s.to_string()).collect(),

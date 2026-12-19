@@ -1,0 +1,98 @@
+diff --git a/openhands/agent_server/docker_runtime/provisioning.py b/openhands/agent_server/docker_runtime/provisioning.py
+index 99143bf..98c03ac 100644
+--- a/openhands/agent_server/docker_runtime/provisioning.py
++++ b/openhands/agent_server/docker_runtime/provisioning.py
+@@ -47,6 +47,7 @@ class RuntimeProvisioningStore:
+         persistence = _get_persistence_dir(config).resolve()
+         self.control_root = persistence / "runtime-control"
+         self.data_root = persistence / "runtime-data"
++        self.workspace_root = Path(os.environ["OPENHANDS_RUNTIME_WORKSPACE"])
+         self._identities: dict[UUID, tuple[tuple[int, int, int], RuntimeIdentity]] = {}
+         for root in (self.control_root, self.data_root):
+             if root.is_symlink():
+@@ -130,7 +131,7 @@ class RuntimeProvisioningStore:
+                 )
+             if workspace_path is None:
+                 workspace_path = self.direct_child(
+-                    self.runtime_dir(conversation_id), "workspace"
++                    self.workspace_root, conversation_id.hex
+                 )
+                 workspace_path.mkdir(parents=True, mode=0o700, exist_ok=True)
+             else:
+diff --git a/openhands/agent_server/docker_runtime/registry.py b/openhands/agent_server/docker_runtime/registry.py
+index 2e2efb0..29cc623 100644
+--- a/openhands/agent_server/docker_runtime/registry.py
++++ b/openhands/agent_server/docker_runtime/registry.py
+@@ -96,6 +96,7 @@ class ConversationContainer:
+             raise RuntimeError(
+                 f"Failed to stop conversation container: {result.stderr}"
+             )
++        execute_command(["docker", "rm", self.container_id])
+ 
+     def is_running(self) -> bool:
+         result = execute_command(
+@@ -743,18 +744,17 @@ class DockerConversationRegistry(ConversationRegistry):
+             if options.cpus is not None
+             else self.config.conversation_container_cpus
+         )
+-        if cpus is not None:
++        if cpus is not None and os.environ.get("OPENHANDS_RUNTIME_CPU_CONTROLLER") == "true":
+             flags.extend(("--cpus", str(cpus)))
+         if self.config.conversation_container_pids_limit is not None:
+             flags.extend(
+                 ("--pids-limit", str(self.config.conversation_container_pids_limit))
+             )
+ 
++        container_name = f"{os.environ['OPENHANDS_RUNTIME_PREFIX']}{uuid4()}"
+         command = [
+             "docker",
+-            "run",
+-            "-d",
+-            "--rm",
++            "create",
+             "--user",
+             f"{os.getuid()}:{os.getgid()}",
+             "--cap-drop",
+@@ -764,14 +764,12 @@ class DockerConversationRegistry(ConversationRegistry):
+             # Core dumps land in the bind-mounted workspace at 1-2 GB each.
+             "--ulimit",
+             "core=0",
+-            "--add-host",
+-            "host.docker.internal:host-gateway",
+             "--label",
+             f"{_OWNER_LABEL}={self.owner}",
+             "--name",
+-            f"agent-server-conversation-{uuid4()}",
+-            "-p",
+-            "127.0.0.1::8000",
++            container_name,
++            "--network",
++            os.environ["OPENHANDS_RUNTIME_NETWORK"],
+             *flags,
+             self.config.conversation_image,
+             "--host",
+@@ -787,19 +785,18 @@ class DockerConversationRegistry(ConversationRegistry):
+ 
+         container_id = result.stdout.strip()
+         try:
+-            binding = execute_command(["docker", "port", container_id, "8000/tcp"])
+-            address, port = binding.stdout.strip().rsplit(":", 1)
+-            if binding.returncode != 0 or address != "127.0.0.1":
+-                raise RuntimeError("Docker did not create a loopback port binding")
++            result = execute_command(["docker", "start", container_id])
++            if result.returncode != 0:
++                raise RuntimeError(result.stderr.strip() or "docker start failed")
+             container = ConversationContainer(
+-                host=f"http://127.0.0.1:{int(port)}",
++                host=f"http://{container_name}:8000",
+                 api_key=identity.api_key.get_secret_value(),
+                 container_id=container_id,
+             )
+             self._wait_until_ready(container)
+             return container
+         except BaseException:
+-            execute_command(["docker", "stop", container_id])
++            execute_command(["docker", "rm", "-f", container_id])
+             raise
+ 
+     def _wait_until_ready(self, container: ConversationContainer) -> None:

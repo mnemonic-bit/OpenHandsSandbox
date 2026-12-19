@@ -1,8 +1,9 @@
 services:
   docker-socket-policy:
-    image: ghcr.io/chainsafe/docker-socket-policy-rs:v0.6.0
+    image: "${DSP_PROXY_IMAGE:-localhost/openhands-sandbox-proxy:dev}"
+    build: ./proxy
     user: "65532:65532"
-    userns_mode: "${DSP_PROXY_USERNS:-}"
+    userns_mode: keep-id:uid=65532,gid=65532
     labels:
       workload-policy.digest: "${DSP_POLICY_DIGEST:-checked-in}"
     security_opt:
@@ -13,29 +14,52 @@ services:
       --docker-host=/var/run/docker.sock
       --config-dir=/etc/docker-socket-policy/services
       --log-file=/var/log/docker-socket-policy/audit.log
-      --listen-socket-group=${DSP_SOCKET_GROUP:-2375}
-    group_add:
-      - "${DSP_SOCKET_GROUP:-2375}"
-      - "${DSP_ENGINE_GROUP:-65532}"
+      --listen-socket-group=65532
     volumes:
       - "${DSP_ENGINE_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro"
       - "${DSP_POLICY_DIR:-./policies}:/etc/docker-socket-policy/services:ro"
       - "${DSP_SOCKET_STORAGE:-dsp-socket}:/run/docker-socket-policy"
       - "${DSP_LOG_STORAGE:-dsp-logs}:/var/log/docker-socket-policy"
+      - "${DSP_WORKSPACE:-/tmp}:${DSP_WORKSPACE:-/tmp}:ro"
+      - "${DSP_APP_STORAGE:-/tmp/openhands}/conversations:${DSP_APP_STORAGE:-/tmp/openhands}/conversations:ro"
+      - "${DSP_APP_STORAGE:-/tmp/openhands}/runtime-data:${DSP_APP_STORAGE:-/tmp/openhands}/runtime-data:ro"
+    network_mode: none
 
   parent:
-    image: docker.io/library/docker:28-cli
+    image: "${DSP_CANVAS_IMAGE:-localhost/openhands-sandbox-canvas:dev}"
+    build: ./canvas
+    userns_mode: keep-id:uid=10001,gid=10001
     restart: unless-stopped
     depends_on:
       - docker-socket-policy
     environment:
       DOCKER_HOST: unix:///run/docker-socket-policy/docker-socket-policy.sock
-    group_add:
-      - "${DSP_SOCKET_GROUP:-2375}"
+      OH_CONVERSATION_RUNTIME: docker
+      OH_CONVERSATION_IMAGE: ghcr.io/openhands/agent-server:1.73.1-python
+      OH_PERSISTENCE_DIR: "${DSP_APP_STORAGE:-/tmp/openhands}"
+      OH_CONVERSATIONS_PATH: "${DSP_APP_STORAGE:-/tmp/openhands}/conversations"
+      OPENHANDS_RUNTIME_PREFIX: "${DSP_RUNTIME_PREFIX:-openhands-runtime-}"
+      OPENHANDS_RUNTIME_NETWORK: "${DSP_NETWORK_NAME:-openhands-sandbox-runtime}"
+      OPENHANDS_RUNTIME_WORKSPACE: "${DSP_WORKSPACE:-/tmp}"
+      OPENHANDS_RUNTIME_CPU_CONTROLLER: "${DSP_CPU_CONTROLLER:-false}"
+    ports:
+      - "127.0.0.1:${OPENHANDS_PORT:-3000}:8000"
     volumes:
       - "${DSP_SOCKET_STORAGE:-dsp-socket}:/run/docker-socket-policy:${DSP_PARENT_MOUNT_MODE:-ro}"
-    command: sleep infinity       # for interactive testing; remove for real use
+      - "${DSP_APP_STORAGE:-canvas-state}:/home/openhands/.openhands"
+      - "${DSP_APP_STORAGE:-canvas-state}:${DSP_APP_STORAGE:-/tmp/openhands}"
+      - "${DSP_WORKSPACE:-/tmp}:${DSP_WORKSPACE:-/tmp}"
+    networks:
+      - runtime
+
+networks:
+  runtime:
+    name: "${DSP_NETWORK_NAME:-openhands-sandbox-runtime}"
+    driver: bridge
+    driver_opts:
+      isolate: "true"
 
 volumes:
+  canvas-state:
   dsp-socket:
   dsp-logs:

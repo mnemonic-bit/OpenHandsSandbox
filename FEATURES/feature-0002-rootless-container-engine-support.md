@@ -2,6 +2,8 @@
 
 ## Goal
 
+This feature documents the original generic workload fixture and its regression coverage. The current launcher starts Agent Canvas on rootless Podman; see [the README](../README.md) for CLI usage and [Feature 0003](feature-0003-agent-canvas.md) for the runtime policy.
+
 The operator can start the policy-gated workload stack under an unprivileged Linux account with one Compose file. Rootless Podman is the default and is required for the first release. Rootless Docker can be selected explicitly and earns support by passing the same acceptance suite. The selected rootless engine runs the parent and its sibling workloads on the same host.
 
 This feature extends [Feature 0001](feature-0001-policy-gated-docker-out-of-docker.md). Its policy rules remain the acceptance baseline. This feature makes the rootless engine and workload data directory configurable. See the [glossary](../GLOSSARY.md) for shared terminology.
@@ -41,21 +43,6 @@ Use the same end-to-end suite with either engine. The suite uses the selected en
 Record an end-to-end pass on a clean rootless Linux environment, including the engine and Compose provider versions. The first release requires a recorded rootless Podman pass. Claim Docker support after a recorded rootless Docker pass against the same criteria. Rootful runs can help diagnose problems. CI automation is deferred.
 
 On 2026-12-04, all seven tests passed on Debian 12 x86-64 with rootless Podman 4.3.1, Netavark 1.4.0, and Podman Compose 1.6.0. The suite started with an empty container list and pulled the parent and workload images. The published v0.6.0 proxy image was preloaded by its GitHub-listed digest because the sandbox clock prevented normal GHCR certificate validation. Docker Compose v2.40.3 passed configuration validation. Rootless Docker end-to-end verification is pending. [Published proxy image](https://github.com/orgs/ChainSafe/packages/container/docker-socket-policy-rs/1388801300?tag=v0.6.0)
-
-## Running the stack
-
-Run the [launcher](../launch.py) from a Linux account configured for rootless containers. It requires Python 3.9 or later and PyYAML. For Podman, use a release that supports `keep-id:uid=65532,gid=65532` and a Compose provider with `userns_mode` and `group_add` support, such as `podman-compose` 1.6.0. Enable the API socket and choose a directory owned by your account.
-
-```sh
-systemctl --user enable --now podman.socket
-mkdir -p "$HOME/workload-data"
-python3 launch.py up --workload-data "$HOME/workload-data"
-python3 launch.py down
-```
-
-Use `--engine docker` for both commands to try rootless Docker with Docker Compose v2. Start the user Docker service first. The non-root policy proxy needs the rootless Docker socket to grant write access to the engine account's primary group. The launcher checks this before starting Compose. Use `--engine-socket` when the selected engine listens at a custom path.
-
-The launcher renders the workload policy into private project storage under `${XDG_STATE_HOME:-$HOME/.local/state}/workload-policy`. It changes only the source of the read-write bind to `/mnt/data/projects`. Use the resolved host path as the source in either `-v` or `--mount`. On an SELinux-enforcing host, the workload data directory must already have a container-accessible label. Use the same `--project-name`, `--state-dir`, and `--engine-socket` overrides when bringing the project down.
 
 ## Running the acceptance suite
 

@@ -14,11 +14,14 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
 
 import yaml
 
 ROOT = Path(__file__).resolve().parent
 WORKLOAD_TARGET = "/mnt/data/projects"
+RUNTIME_IMAGE = "ghcr.io/openhands/agent-server:1.73.1-python"
 
 
 class LaunchError(Exception):
@@ -26,7 +29,7 @@ class LaunchError(Exception):
 
 
 class Project:
-    def __init__(self, engine, engine_socket, state_dir, name):
+    def __init__(self, engine, engine_socket, state_dir, name, *, canvas=True):
         runtime_dir = Path(
             os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
         )
@@ -36,11 +39,17 @@ class Project:
         )
         self.engine_name = engine
         self.name = name
+        self.canvas = canvas
         self.state_dir = state_dir.expanduser().resolve()
         self.storage = self.state_dir / engine / name
         self.socket_dir = self.storage / "socket"
         self.log_dir = self.storage / "logs"
         self.policy_dir = self.storage / "policies"
+        self.app_dir = self.storage / "canvas"
+        project_key = hashlib.sha256(
+            f"{self.socket}:{self.storage}".encode()
+        ).hexdigest()[:16]
+        self.runtime_prefix = f"openhands-{project_key}-"
         self.env = os.environ.copy()
         for key in (
             "DOCKER_CONTEXT",
@@ -65,6 +74,9 @@ class Project:
             DSP_ENGINE_GROUP="65532" if engine == "podman" else "0",
             DSP_PROXY_SECURITY_OPT="no-new-privileges:true",
             DSP_PARENT_MOUNT_MODE="ro",
+            DSP_APP_STORAGE=str(self.app_dir),
+            DSP_RUNTIME_PREFIX=self.runtime_prefix,
+            DSP_NETWORK_NAME=f"openhands-{project_key}-runtime",
         )
         self.engine = (engine,)
         provider = (
@@ -72,7 +84,8 @@ class Project:
             if engine == "podman"
             else ("docker", "compose")
         )
-        self.compose = (*provider, "-f", str(ROOT / "docker-compose.yml"), "-p", name)
+        compose_file = "docker-compose.yml" if canvas else "tests/policy-compose.yml"
+        self.compose = (*provider, "-f", str(ROOT / compose_file), "-p", name)
 
     def run(self, *command, timeout=30, check=True):
         result = subprocess.run(
@@ -126,6 +139,8 @@ class Project:
         if self.engine_name == "podman":
             security = details.get("host", {}).get("security", {})
             rootless = security.get("rootless")
+            controllers = details.get("host", {}).get("cgroupControllers", [])
+            self.env["DSP_CPU_CONTROLLER"] = "true" if "cpu" in controllers else "false"
             if security.get("selinuxEnabled"):
                 self.env.update(
                     DSP_PROXY_SECURITY_OPT="label=disable", DSP_PARENT_MOUNT_MODE="ro,z"
@@ -183,15 +198,7 @@ class Project:
             os.close(directory)
 
     def prepare(self, workload_data):
-        data = workload_data.expanduser().resolve(strict=True)
-        if (
-            not data.is_dir()
-            or data.stat().st_uid != os.getuid()
-            or not os.access(data, os.W_OK | os.X_OK)
-        ):
-            raise LaunchError(
-                f"Workload data directory must be owned and writable by this account: {data}"
-            )
+        data = workload_data.expanduser().resolve(strict=not self.canvas)
         if (
             data.is_relative_to(self.state_dir)
             or self.state_dir.is_relative_to(data)
@@ -200,11 +207,40 @@ class Project:
             raise LaunchError(
                 f"Workload data directory overlaps project storage or the engine socket: {data}"
             )
-
+        if self.canvas:
+            data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if (
+            not data.is_dir()
+            or data.stat().st_uid != os.getuid()
+            or not os.access(data, os.W_OK | os.X_OK)
+        ):
+            raise LaunchError(
+                f"Workload data directory must be owned and writable by this account: {data}"
+            )
         for path in (self.storage, self.socket, data):
             if ":" in str(path):
                 raise LaunchError(f"Bind mount paths cannot contain a colon: {path}")
 
+        if self.canvas:
+            roots = (self.app_dir / "conversations", self.app_dir / "runtime-data")
+            for path in (self.app_dir, *roots):
+                path.mkdir(mode=0o700, exist_ok=True)
+                if path.is_symlink() or path.stat().st_uid != os.getuid():
+                    raise LaunchError(f"Expected a project directory owned by this account: {path}")
+                path.chmod(0o700)
+            self.env["DSP_WORKSPACE"] = str(data)
+            policy = yaml.safe_load((ROOT / "policies/runtime.yaml").read_text())
+            policy["container_name_prefix"] = self.runtime_prefix
+            policy["container_config"]["network_mode"] = self.env["DSP_NETWORK_NAME"]
+            policy["runtime"]["bind_roots"] = [str(data), *(str(path) for path in roots)]
+        else:
+            policy = self.workload_policy(data)
+        policy_text = yaml.safe_dump(policy, sort_keys=False)
+        self.env["DSP_POLICY_DIGEST"] = hashlib.sha256(policy_text.encode()).hexdigest()
+        self.write_policy(policy_text)
+
+    @staticmethod
+    def workload_policy(data):
         policy = yaml.safe_load((ROOT / "policies/workload.yaml").read_text())
         mounts = [
             mount
@@ -216,9 +252,9 @@ class Project:
                 f"The workload policy must have one read-write bind to {WORKLOAD_TARGET}."
             )
         mounts[0]["host_path"] = str(data)
-        policy_text = yaml.safe_dump(policy, sort_keys=False)
-        self.env["DSP_POLICY_DIGEST"] = hashlib.sha256(policy_text.encode()).hexdigest()
+        return policy
 
+    def write_policy(self, policy_text):
         # The private project directory contains both the socket lock and policy.
         # Docker's proxy uses the mapped primary group for its writable mounts.
         try:
@@ -300,24 +336,71 @@ class Project:
 
     def start(self):
         self.run(*self.compose, "config", "--quiet")
+        if self.canvas:
+            for service, image in (
+                ("docker-socket-policy", self.env.get("DSP_PROXY_IMAGE", "localhost/openhands-sandbox-proxy:dev")),
+                ("parent", self.env.get("DSP_CANVAS_IMAGE", "localhost/openhands-sandbox-canvas:dev")),
+            ):
+                if self.run(*self.engine, "image", "inspect", image, check=False).returncode:
+                    self.run(*self.compose, "build", service, timeout=1200)
+            if self.run(*self.engine, "image", "inspect", RUNTIME_IMAGE, check=False).returncode:
+                self.run(*self.engine, "pull", RUNTIME_IMAGE, timeout=600)
         self.run(*self.compose, "up", "-d", timeout=240)
-        return self.wait_for_proxy()
+        api_version = self.wait_for_proxy()
+        if self.canvas:
+            self.wait_for_canvas()
+        return api_version
+
+    def down(self):
+        if self.service_id("parent"):
+            self.run(*self.compose, "stop", "parent", timeout=90)
+        if self.canvas:
+            runtimes = self.run(
+                *self.engine, "ps", "-aq", "--no-trunc",
+                "--filter", f"name=^{self.runtime_prefix}",
+                "--filter", f"network={self.env['DSP_NETWORK_NAME']}",
+            ).stdout.split()
+            for runtime in runtimes:
+                self.run(*self.engine, "rm", "-f", "--ignore", runtime)
+        self.run(*self.compose, "down", timeout=90)
+
+    @property
+    def url(self):
+        port = int(self.env.get("OPENHANDS_PORT") or "3000")
+        if not 1 <= port <= 65535:
+            raise LaunchError("OPENHANDS_PORT must be between 1 and 65535.")
+        return f"http://127.0.0.1:{port}"
+
+    def wait_for_canvas(self):
+        deadline = time.monotonic() + 120
+        opener = build_opener(ProxyHandler({}))
+        for route in ("/ready", "/canvas/"):
+            while True:
+                try:
+                    with opener.open(self.url + route, timeout=2) as response:
+                        if response.status == 200:
+                            break
+                except (OSError, URLError):
+                    pass
+                if time.monotonic() >= deadline:
+                    raise LaunchError(f"Agent Canvas did not become ready at {self.url + route}. Run openhands-sandbox logs.")
+                time.sleep(1)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("up", "down"), nargs="?", default="up")
+    parser.add_argument("action", choices=("up", "down", "status", "logs"), nargs="?", default="up")
     parser.add_argument("--engine", choices=("podman", "docker"), default="podman")
     parser.add_argument("--engine-socket", type=Path)
-    parser.add_argument("--workload-data", type=Path)
-    parser.add_argument("--project-name", default="workload-policy")
+    parser.add_argument("--workload-data", type=Path, default=Path.home() / "openhands-workspace")
+    parser.add_argument("--project-name", default="openhands-sandbox")
     state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
     parser.add_argument(
-        "--state-dir", type=Path, default=state_home / "workload-policy"
+        "--state-dir", type=Path, default=state_home / "openhands-sandbox"
     )
     args = parser.parse_args()
-    if args.action == "up" and args.workload_data is None:
-        parser.error("--workload-data is required for up")
+    if args.engine != "podman":
+        parser.error("Agent Canvas requires rootless Podman")
     allowed = "abcdefghijklmnopqrstuvwxyz0123456789"
     if (
         not args.project_name
@@ -336,11 +419,16 @@ def main():
         project.preflight(starting=args.action == "up")
         with project.locked_storage():
             if args.action == "up":
+                url = project.url
                 project.prepare(args.workload_data)
                 project.start()
-                print(f"{args.project_name} is ready on rootless {args.engine}.")
+                print(f"Agent Canvas is ready at {url}/canvas/")
+            elif args.action == "down":
+                project.down()
             else:
-                project.run(*project.compose, "down", timeout=90)
+                result = project.run(*project.compose, "ps" if args.action == "status" else "logs")
+                print(result.stdout, end="")
+                print(result.stderr, end="", file=sys.stderr)
     except (
         LaunchError,
         OSError,
