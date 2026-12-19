@@ -55,7 +55,7 @@ class DockerOutOfDockerTest(unittest.TestCase):
             *DOCKER,
             "compose",
             "-f",
-            str(ROOT / "docker-compose.yml"),
+            str(ROOT / "tests/policy-compose.yml"),
             "-p",
             cls.project,
         )
@@ -76,6 +76,7 @@ class DockerOutOfDockerTest(unittest.TestCase):
                 Path(socket) if socket else None,
                 directory / "state",
                 cls.project,
+                canvas=False,
             )
             project.preflight()
             cls.rootless_project = project

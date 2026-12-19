@@ -1,0 +1,9 @@
+service_name: conversation-runtime
+allowed_image_prefixes:
+  - ghcr.io/openhands/agent-server
+image_tag_pattern: '^1\.73\.1-python$'
+container_config:
+  user: "10001:10001"
+  security_options:
+    - no-new-privileges:true
+runtime: {}
