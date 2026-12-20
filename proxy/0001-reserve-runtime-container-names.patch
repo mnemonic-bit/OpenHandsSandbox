@@ -148,7 +148,7 @@ index a06cc6e..4ae9bc5 100644
 +#[test]
 +fn runtime_bind_only_accepts_canonical_descendants() {
 +    use std::os::unix::fs::symlink;
-+    let directory = std::env::temp_dir().join(format!("dsp-bind-check-{}", std::process::id()));
++    let directory = std::env::temp_dir().canonicalize().unwrap().join(format!("dsp-bind-check-{}", std::process::id()));
 +    let root = directory.join("workspace");
 +    let child = root.join("child");
 +    let sibling = directory.join("workspace-other");
