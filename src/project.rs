@@ -25,7 +25,8 @@ use crate::{
 };
 
 const WORKLOAD_TARGET: &str = "/mnt/data/projects";
-const RUNTIME_IMAGE: &str = "ghcr.io/openhands/agent-server:1.73.1-python";
+pub(crate) const RUNTIME_IMAGE: &str =
+    "localhost/openhands-sandbox-runtime:1.73.1-python-devin-3000.17.20";
 
 impl Engine {
     pub(crate) fn name(self) -> &'static str {
@@ -453,7 +454,16 @@ impl Project {
                 .status
                 .success()
             {
-                self.run(&["pull", RUNTIME_IMAGE], 600, true)?;
+                self.run(
+                    &[
+                        OsStr::new("build"),
+                        OsStr::new("--tag"),
+                        OsStr::new(RUNTIME_IMAGE),
+                        self.assets().join("runtime").as_os_str(),
+                    ],
+                    1200,
+                    true,
+                )?;
             }
         }
         self.compose(&["up", "-d"], 240, true)?;
