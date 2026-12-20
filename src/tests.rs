@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     Engine,
-    project::{Project, Stack, local_http, run, run_with_input, stdout},
+    project::{Project, RUNTIME_IMAGE, Stack, local_http, run, run_with_input, stdout},
 };
 
 const HOST_SOCKET: &str = "/var/run/docker.sock";
@@ -218,6 +218,9 @@ fn canvas_starts_and_releases_a_conversation_runtime() -> Result<()> {
     let runtime = start_conversation(conversation)?;
     assert!(workspace.join(conversation.simple().to_string()).is_dir());
     let inspected = inspect_output(&project.run(&["inspect", &runtime], 30, true)?)?;
+    assert_eq!(inspected["Config"]["Image"], RUNTIME_IMAGE);
+    let devin = project.run(&["exec", &runtime, "devin", "acp", "--help"], 30, true)?;
+    assert!(stdout(&devin).contains("Usage: devin acp"));
     let networks = inspected["NetworkSettings"]["Networks"]
         .as_object()
         .unwrap();

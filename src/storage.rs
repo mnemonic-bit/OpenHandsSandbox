@@ -150,6 +150,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         "canvas/runtime-network.patch",
         include_bytes!("../canvas/runtime-network.patch"),
     ),
+    (
+        "runtime/Dockerfile",
+        include_bytes!("../runtime/Dockerfile"),
+    ),
     ("proxy/Dockerfile", include_bytes!("../proxy/Dockerfile")),
     (
         "proxy/0001-reserve-runtime-container-names.patch",
@@ -163,7 +167,7 @@ const ASSETS: &[(&str, &[u8])] = &[
 
 pub(crate) fn install_assets(root: &Path) -> Result<()> {
     owned_dir(root, 0o700)?;
-    for directory in ["canvas", "proxy", "tests"] {
+    for directory in ["canvas", "proxy", "runtime", "tests"] {
         owned_dir(&root.join(directory), 0o700)?;
     }
     for (relative, contents) in ASSETS {

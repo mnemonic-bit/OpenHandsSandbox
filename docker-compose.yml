@@ -35,7 +35,7 @@ services:
     environment:
       DOCKER_HOST: unix:///run/docker-socket-policy/docker-socket-policy.sock
       OH_CONVERSATION_RUNTIME: docker
-      OH_CONVERSATION_IMAGE: ghcr.io/openhands/agent-server:1.73.1-python
+      OH_CONVERSATION_IMAGE: localhost/openhands-sandbox-runtime:1.73.1-python-devin-3000.17.20
       OH_PERSISTENCE_DIR: "${DSP_APP_STORAGE:-/tmp/openhands}"
       OH_CONVERSATIONS_PATH: "${DSP_APP_STORAGE:-/tmp/openhands}/conversations"
       OPENHANDS_RUNTIME_PREFIX: "${DSP_RUNTIME_PREFIX:-openhands-runtime-}"

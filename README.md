@@ -21,9 +21,17 @@ The [Rust builds workflow](.github/workflows/rust.yml) uploads release binaries 
 
 The workspace defaults to `~/openhands-workspace` and is created on first launch. Use `--workload-data` to select another user-owned directory, separate from the project state. New default conversation workspaces are individual directories under that root. Canvas session keys, conversation state and proxy audit logs persist under `${XDG_STATE_HOME:-$HOME/.local/state}/openhands-sandbox/podman/<project>` across `down`. If Canvas prompts for its local session key, read it from `canvas/agent-canvas/api-key.txt` under that project directory. Do not share the key. Configure a model provider in Canvas to run an agent turn.
 
+## Use Devin CLI in Agent Canvas
+
+The sandbox includes Devin CLI in each Docker conversation runtime on Linux x86-64 and ARM64. No host CLI installation is needed. If upgrading a running sandbox, run `openhands-sandbox down` before `up` so conversations use the new runtime image. Conversation state is preserved.
+
+1. In Canvas, open **Agents**, set **Agent** to **ACP** and **Preset** to **Custom**, then set **Command** to `devin acp`.
+2. In **Settings → Secrets**, add the credential as a global secret named `WINDSURF_API_KEY`, the environment variable [Devin CLI ACP reads](https://docs.devin.ai/cli/reference/commands#devin-acp). If the profile limits which secrets are passed to the agent, allow that secret for the Devin profile. Do not put the credential in the command. A host-side login is not copied into the conversation runtime.
+3. Save and start a new conversation. Existing conversations retain the agent they started with.
+
 ## Security boundary
 
-- Only the proxy has the raw engine socket. Canvas uses the proxy's Unix socket; the runtime has neither socket. Runtime creation is restricted to the pinned Agent Server version and the project's runtime name prefix. The proxy disables privileged mode, drops Linux capabilities, applies `no-new-privileges`, and denies host PID and Docker exec requests.
+- Only the proxy has the raw engine socket. Canvas uses the proxy's Unix socket; the runtime has neither socket. Runtime creation is restricted to the pinned sandbox runtime image and the project's runtime name prefix. The proxy disables privileged mode, drops Linux capabilities, applies `no-new-privileges`, and denies host PID and Docker exec requests.
 - Runtimes use the project's isolated Netavark bridge, with no published runtime ports or alternate network attachment. The bridge provides DNS for Canvas to reach runtimes by container name and allows outbound connections for model providers. It is shared within the project, not a network security boundary between its conversations. Keep the Canvas port bound to host loopback.
 - The proxy sees the approved roots read-only at the same absolute paths as the host. It allows only canonical descendants of the workspace, conversation data, and runtime data roots, not the roots themselves, the Canvas key directory, or the engine socket. Agent Server picks the individual directories attached to each runtime. Treat Canvas and the engine owner as trusted.
 - **Residual mount risk:** the proxy validates a path before Podman resolves it; it does not pin the directory to an open file descriptor. Do not allow untrusted local users to rename or replace the approved roots or their mount-source ancestors. Keep approved roots free of host submounts and other data you do not intend to make available to runtimes. On SELinux hosts, use container-accessible labels on the approved storage.
