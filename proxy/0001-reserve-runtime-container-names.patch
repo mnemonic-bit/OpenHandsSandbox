@@ -260,6 +260,124 @@ index a06cc6e..4ae9bc5 100644
          user_id: None,
          group_id: None,
          allowed_image_prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
+@@ -1037,7 +1107,116 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-
++
++    fn runtime_test_policy() -> Policy {
++        serde_yaml::from_str(
++            r#"
++service_name: runtime
++allowed_image_prefixes: [alpine]
++container_name_prefix: runtime-
++container_config: {network_mode: private-runtime}
++runtime: {bind_roots: [/workspace]}
++"#,
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn test_runtime_host_config_gate_rows() {
++        use serde_json::json;
++
++        let runtime = runtime_test_policy();
++        let regular = make_policy("regular", vec!["alpine"]);
++        let gate = HostConfigGate;
++        let check = |policy: &Policy, field: &str, value| {
++            let body = body_from_json(json!({"HostConfig": {(field): value}}));
++            gate.check("POST", "/containers/create", policy, &body)
++        };
++
++        for (field, empty, configured) in [
++            ("PortBindings", json!({}), json!({"80/tcp": []})),
++            ("PublishAllPorts", json!(false), json!(true)),
++            ("ExtraHosts", json!([]), json!(["example:192.0.2.1"])),
++            ("Tmpfs", json!({}), json!({"/tmp": "ro"})),
++            ("Dns", json!([]), json!(["192.0.2.1"])),
++            ("DnsSearch", json!([]), json!(["example.test"])),
++            ("DnsOptions", json!([]), json!(["timeout:1"])),
++        ] {
++            assert_eq!(check(&runtime, field, json!(null)), Ok(()), "{field}");
++            assert_eq!(check(&runtime, field, empty), Ok(()), "{field}");
++            assert_eq!(
++                check(&runtime, field, configured.clone()),
++                Err(format!("HostConfig.{field} is not allowed for runtime service runtime")),
++            );
++            assert_eq!(check(&regular, field, configured), Ok(()), "{field}");
++        }
++
++        for (mode, allowed) in [
++            (json!(null), true),
++            (json!(""), true),
++            (json!("keep-id:uid=10001,gid=10001"), true),
++            (json!("keep-id:uid=10002,gid=10002"), false),
++            (json!("private"), false),
++        ] {
++            let result = check(&runtime, "UsernsMode", mode.clone());
++            assert_eq!(result.is_ok(), allowed, "{mode}: {result:?}");
++            if let Err(reason) = result {
++                assert!(reason.starts_with("HostConfig.UsernsMode value"), "{reason}");
++            }
++        }
++        assert!(check(&regular, "UsernsMode", json!("keep-id:uid=10001,gid=10001")).is_err());
++    }
++
++    #[test]
++    fn test_runtime_network_endpoints_are_normalized() {
++        use serde_json::json;
++
++        let policy = runtime_test_policy();
++        let chain = Chain::new();
++        let settings = json!({"Aliases": ["caller"], "IPAMConfig": {"IPv4Address": "192.0.2.1"}});
++        for (name, endpoints, denied) in [
++            ("absent", None, None),
++            ("empty", Some(json!({})), None),
++            ("default settings", Some(json!({"default": settings})), None),
++            (
++                "dedicated network settings",
++                Some(json!({"private-runtime": settings})),
++                None,
++            ),
++            ("both", Some(json!({"default": {}, "private-runtime": settings})), None),
++            (
++                "other network",
++                Some(json!({"other": {}})),
++                Some("network \"other\" is not allowed"),
++            ),
++            (
++                "malformed",
++                Some(json!([])),
++                Some("EndpointsConfig must be a JSON object"),
++            ),
++        ] {
++            let mut body = body_from_json(json!({"HostConfig": {"NetworkMode": "bridge"}}));
++            if let Some(endpoints) = endpoints {
++                body.insert("NetworkingConfig".into(), json!({"EndpointsConfig": endpoints}));
++            }
++            let result = chain.execute("POST", "/containers/create", &policy, &body);
++            if let Some(reason) = denied {
++                assert!(!result.allowed, "{name}");
++                assert!(result.reason.contains(reason), "{name}: {}", result.reason);
++                assert!(result.modified_body.is_none(), "{name}");
++            } else {
++                assert!(result.allowed, "{name}: {}", result.reason);
++                let forwarded: serde_json::Value = serde_json::from_slice(&result.modified_body.unwrap()).unwrap();
++                assert_eq!(forwarded["HostConfig"]["NetworkMode"], "private-runtime", "{name}");
++                assert_eq!(
++                    forwarded["NetworkingConfig"]["EndpointsConfig"],
++                    json!({"private-runtime": {}}),
++                    "{name}",
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn test_registry_gate_allows_allowed_image() {
+         let gate = RegistryGate;
 diff --git a/rs/src/policy.rs b/rs/src/policy.rs
 index cc064a6..86e52de 100644
 --- a/rs/src/policy.rs
