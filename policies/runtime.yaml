@@ -1,6 +1,7 @@
 service_name: conversation-runtime
 allowed_image_prefixes:
   - localhost/openhands-sandbox-runtime
+image_tag_pattern: '^1\.73\.1-python-devin-3000\.17\.20$'
 container_config:
   user: "10001:10001"
   security_options:
