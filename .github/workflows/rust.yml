@@ -16,7 +16,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -43,7 +43,7 @@ jobs:
           cargo build --locked --release --bins --manifest-path "$proxy_source/rs/Cargo.toml"
           cp "$proxy_source/rs/target/release/docker-socket-policy" target/release/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         if: runner.os != 'Windows'
         with:
           name: rust-binaries-${{ matrix.os }}
@@ -51,19 +51,27 @@ jobs:
           path: |
             target/release/openhands-sandbox
             target/release/docker-socket-policy
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         if: runner.os == 'Windows'
         with:
           name: rust-binaries-${{ matrix.os }}
           if-no-files-found: error
           path: target/release/openhands-sandbox.exe
 
+  msrv:
+    name: Rust 1.89 MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo test --locked
+
   linux-rootless-podman-smoke:
     name: Linux rootless Podman smoke
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install Podman and Podman Compose

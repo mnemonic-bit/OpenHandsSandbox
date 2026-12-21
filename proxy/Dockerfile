@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.85.1-alpine3.21 AS source
+FROM docker.io/library/rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS source
 RUN apk add --no-cache curl musl-dev patch
 WORKDIR /upstream
 RUN curl --fail --silent --show-error --location \
