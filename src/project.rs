@@ -25,8 +25,27 @@ use crate::{
 };
 
 const WORKLOAD_TARGET: &str = "/mnt/data/projects";
-pub(crate) const RUNTIME_IMAGE: &str =
-    "localhost/openhands-sandbox-runtime:1.73.1-python-devin-3000.17.20";
+const IMAGE_REPOSITORY_PREFIX: &str = "localhost/openhands-sandbox-";
+
+struct Images {
+    proxy: String,
+    canvas: String,
+    runtime_tag: String,
+}
+
+impl Images {
+    fn bundled() -> Self {
+        Self {
+            proxy: format!("{IMAGE_REPOSITORY_PREFIX}proxy:{}", image_tag("proxy")),
+            canvas: format!("{IMAGE_REPOSITORY_PREFIX}canvas:{}", image_tag("canvas")),
+            runtime_tag: image_tag("runtime"),
+        }
+    }
+
+    fn runtime(&self) -> String {
+        format!("{IMAGE_REPOSITORY_PREFIX}runtime:{}", self.runtime_tag)
+    }
+}
 
 impl Engine {
     pub(crate) fn name(self) -> &'static str {
@@ -50,6 +69,7 @@ pub(crate) struct Project {
     pub(crate) storage: PathBuf,
     pub(crate) runtime_prefix: String,
     pub(crate) network: String,
+    images: Images,
     env: Vec<(&'static str, OsString)>,
     stack: Stack,
     state_dir: PathBuf,
@@ -90,6 +110,7 @@ impl Project {
         let network = format!("openhands-{project_key}-runtime");
         let endpoint = format!("unix://{}", socket.display());
         let podman = engine == Engine::Podman;
+        let images = Images::bundled();
         let env = vec![
             ("CONTAINER_HOST", endpoint.clone().into()),
             ("DOCKER_HOST", endpoint.into()),
@@ -98,6 +119,9 @@ impl Project {
             ("DSP_SOCKET_STORAGE", storage.join("socket").into()),
             ("DSP_LOG_STORAGE", storage.join("logs").into()),
             ("DSP_APP_STORAGE", storage.join("canvas").into()),
+            ("DSP_PROXY_IMAGE", images.proxy.clone().into()),
+            ("DSP_CANVAS_IMAGE", images.canvas.clone().into()),
+            ("DSP_RUNTIME_IMAGE", images.runtime().into()),
             (
                 "DSP_PROXY_USERNS",
                 if podman {
@@ -124,6 +148,7 @@ impl Project {
             storage,
             runtime_prefix,
             network,
+            images,
             env,
             stack,
             state_dir,
@@ -331,6 +356,7 @@ impl Project {
                 let mut policy: Value =
                     serde_saphyr::from_str(include_str!("../policies/runtime.yaml"))?;
                 policy["container_name_prefix"] = json!(self.runtime_prefix);
+                policy["image_tag_pattern"] = json!(format!("^{}$", self.images.runtime_tag));
                 policy["container_config"]["network_mode"] = json!(self.network);
                 policy["runtime"]["bind_roots"] = json!([data, conversations, runtime_data]);
                 policy
@@ -421,36 +447,24 @@ impl Project {
         );
     }
 
-    pub(crate) fn start(&self) -> Result<String> {
+    pub(crate) fn start_services(&self) -> Result<()> {
         self.compose(&["config", "--quiet"], 30, true)?;
         if self.stack == Stack::Canvas {
-            for (service, key, default) in [
-                (
-                    "docker-socket-policy",
-                    "DSP_PROXY_IMAGE",
-                    "localhost/openhands-sandbox-proxy:dev",
-                ),
-                (
-                    "parent",
-                    "DSP_CANVAS_IMAGE",
-                    "localhost/openhands-sandbox-canvas:dev",
-                ),
+            for (service, image) in [
+                ("docker-socket-policy", &self.images.proxy),
+                ("parent", &self.images.canvas),
             ] {
-                let image = self.get_env(key).unwrap_or_else(|| default.into());
                 if !self
-                    .run(
-                        &[OsStr::new("image"), OsStr::new("inspect"), &image],
-                        30,
-                        false,
-                    )?
+                    .run(&["image", "inspect", image], 30, false)?
                     .status
                     .success()
                 {
                     self.compose(&["build", service], 1200, true)?;
                 }
             }
+            let runtime = self.runtime_image();
             if !self
-                .run(&["image", "inspect", RUNTIME_IMAGE], 30, false)?
+                .run(&["image", "inspect", &runtime], 30, false)?
                 .status
                 .success()
             {
@@ -458,7 +472,7 @@ impl Project {
                     &[
                         OsStr::new("build"),
                         OsStr::new("--tag"),
-                        OsStr::new(RUNTIME_IMAGE),
+                        OsStr::new(&runtime),
                         self.assets().join("runtime").as_os_str(),
                     ],
                     1200,
@@ -467,6 +481,15 @@ impl Project {
             }
         }
         self.compose(&["up", "-d"], 240, true)?;
+        Ok(())
+    }
+
+    pub(crate) fn runtime_image(&self) -> String {
+        self.images.runtime()
+    }
+
+    pub(crate) fn start(&self) -> Result<String> {
+        self.start_services()?;
         let api = self.wait_for_proxy()?;
         if self.stack == Stack::Canvas {
             self.wait_for_canvas()?;
@@ -538,9 +561,24 @@ impl Project {
 }
 
 fn digest(text: impl AsRef<[u8]>) -> String {
+    digest_hex(&Sha256::digest(text))
+}
+
+fn image_tag(context: &str) -> String {
+    let mut hash = Sha256::new();
+    for (path, contents) in storage::build_context(context) {
+        hash.update(path.as_bytes());
+        hash.update([0]);
+        hash.update((contents.len() as u64).to_be_bytes());
+        hash.update(contents);
+    }
+    format!("sha256-{}", digest_hex(&hash.finalize()))
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
-    Sha256::digest(text)
+    bytes
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {
             write!(hex, "{byte:02x}").expect("writing to a String cannot fail");

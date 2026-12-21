@@ -165,6 +165,13 @@ const ASSETS: &[(&str, &[u8])] = &[
     ),
 ];
 
+pub(crate) fn build_context(context: &str) -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    ASSETS.iter().copied().filter(move |(path, _)| {
+        path.split_once('/')
+            .is_some_and(|(directory, _)| directory == context)
+    })
+}
+
 pub(crate) fn install_assets(root: &Path) -> Result<()> {
     owned_dir(root, 0o700)?;
     for directory in ["canvas", "proxy", "runtime", "tests"] {
