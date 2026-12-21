@@ -57,3 +57,38 @@ jobs:
           name: rust-binaries-${{ matrix.os }}
           if-no-files-found: error
           path: target/release/openhands-sandbox.exe
+
+  linux-rootless-podman-smoke:
+    name: Linux rootless Podman smoke
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Podman and Podman Compose
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman uidmap netavark aardvark-dns passt
+          pipx install podman-compose==1.6.0
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Start the rootless Podman socket
+        shell: bash
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          systemctl --user start podman.socket
+          socket="$XDG_RUNTIME_DIR/podman/podman.sock"
+          test -S "$socket"
+          engine=$(podman --remote --url "unix://$socket" info --format '{{.Host.Security.Rootless}} {{.Host.NetworkBackend}}')
+          echo "Podman engine (rootless, network backend): $engine"
+          test "$engine" = "true netavark"
+          printf 'XDG_RUNTIME_DIR=%s\nTEST_ENGINE_SOCKET=%s\n' "$XDG_RUNTIME_DIR" "$socket" >> "$GITHUB_ENV"
+
+      - name: Run the Canvas conversation lifecycle smoke test
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/canvas-smoke.log"
+          cargo test --locked tests::canvas_starts_and_releases_a_conversation_runtime -- --ignored --exact --nocapture | tee "$log"
+          grep -q '^test result: ok\. 1 passed;' "$log"
