@@ -1,4 +1,4 @@
-FROM ghcr.io/openhands/agent-server:1.73.1-python
+FROM ghcr.io/openhands/agent-server:1.73.1-python@sha256:b3cd97e8080844fa57492c3e4d4c6468514a5aabaa02d92cba5cb3fa661f6667
 USER root
 
 # Bundles and checksums from https://static.devin.ai/cli/3000.17.20/manifest.json
