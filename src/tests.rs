@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     Engine,
-    project::{Project, RUNTIME_IMAGE, Stack, local_http, run, run_with_input, stdout},
+    project::{Project, Stack, local_http, run, run_with_input, stdout},
 };
 
 const HOST_SOCKET: &str = "/var/run/docker.sock";
@@ -110,6 +110,117 @@ fn project_storage_is_private_locked_and_policies_are_scoped() -> Result<()> {
     );
     drop(lock);
     assert!(project.locked_storage().is_ok());
+    Ok(())
+}
+
+#[test]
+fn canvas_replaces_cached_images_from_an_older_launcher() -> Result<()> {
+    let root = tempdir()?;
+    let store = root.path().join("images");
+    let launches = root.path().join("launches");
+    let stale = [
+        "localhost/openhands-sandbox-proxy:dev",
+        "localhost/openhands-sandbox-canvas:dev",
+        "localhost/openhands-sandbox-runtime:1.73.1-python-devin-3000.17.20",
+    ];
+    fs::write(&store, format!("{}\n", stale.join("\n")))?;
+    let tools = root.path().join("bin");
+    fs::create_dir(&tools)?;
+    for (name, script) in [
+        (
+            "podman",
+            r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+    "image inspect") grep -Fxq "$3" "$IMAGE_STORE" ;;
+    "build --tag")
+        test -f "$4/Dockerfile"
+        if [ -n "$FAIL_RUNTIME_BUILD" ]; then
+            echo "fixture runtime build failed" >&2
+            exit 1
+        fi
+        printf '%s\n' "$3" >> "$IMAGE_STORE"
+        ;;
+    *) exit 2 ;;
+esac
+"#,
+        ),
+        (
+            "podman-compose",
+            r#"#!/bin/sh
+set -eu
+shift 5
+case "$1 $2" in
+    "config --quiet") ;;
+    "build docker-socket-policy") printf '%s\n' "$DSP_PROXY_IMAGE" >> "$IMAGE_STORE" ;;
+    "build parent") printf '%s\n' "$DSP_CANVAS_IMAGE" >> "$IMAGE_STORE" ;;
+    "up -d")
+        for image in "$DSP_PROXY_IMAGE" "$DSP_CANVAS_IMAGE" "$DSP_RUNTIME_IMAGE"; do
+            grep -Fxq "$image" "$IMAGE_STORE"
+            printf '%s\n' "$image" >> "$LAUNCHES"
+        done
+        ;;
+    *) exit 2 ;;
+esac
+"#,
+        ),
+    ] {
+        let path = tools.join(name);
+        fs::write(&path, script)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let mut project = Project::new(
+        Engine::Podman,
+        Some(root.path().join("podman.sock")),
+        root.path().join("state"),
+        "upgrade".into(),
+        Stack::Canvas,
+    )?;
+    project.set_env(
+        "PATH",
+        env::join_paths([tools, PathBuf::from("/usr/bin"), PathBuf::from("/bin")])?,
+    );
+    project.set_env("IMAGE_STORE", store.as_os_str());
+    project.set_env("LAUNCHES", launches.as_os_str());
+    project.set_env("FAIL_RUNTIME_BUILD", "");
+    let _lock = project.locked_storage()?;
+    project.install_assets()?;
+    project.prepare(&root.path().join("workspace"))?;
+    project.start_services()?;
+
+    let launched = fs::read_to_string(&launches)?;
+    let images: Vec<_> = launched.lines().collect();
+    assert_eq!(images.len(), 3);
+    for (image, old) in images.iter().zip(stale) {
+        let (repo, tag) = image.split_once(':').context("Missing image tag")?;
+        assert_eq!(repo, old.split_once(':').unwrap().0);
+        let digest = tag
+            .strip_prefix("sha256-")
+            .context("Missing image digest")?;
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+    assert_eq!(images[2], project.runtime_image());
+    let policy: Value = serde_saphyr::from_str(&fs::read_to_string(
+        project.storage.join("policies/workload.yaml"),
+    )?)?;
+    assert_eq!(
+        policy["image_tag_pattern"],
+        format!("^{}$", images[2].split_once(':').unwrap().1)
+    );
+    let expected_store = format!("{}\n{launched}", stale.join("\n"));
+    assert_eq!(fs::read_to_string(&store)?, expected_store);
+
+    project.start_services()?;
+    assert_eq!(fs::read_to_string(&store)?, expected_store);
+    assert_eq!(fs::read_to_string(&launches)?, launched.repeat(2));
+
+    fs::write(&store, format!("{}\n", stale.join("\n")))?;
+    project.set_env("FAIL_RUNTIME_BUILD", "1");
+    let error = project.start_services().unwrap_err();
+    assert!(error.to_string().contains("fixture runtime build failed"));
+    assert_eq!(fs::read_to_string(&launches)?, launched.repeat(2));
     Ok(())
 }
 
@@ -218,7 +329,7 @@ fn canvas_starts_and_releases_a_conversation_runtime() -> Result<()> {
     let runtime = start_conversation(conversation)?;
     assert!(workspace.join(conversation.simple().to_string()).is_dir());
     let inspected = inspect_output(&project.run(&["inspect", &runtime], 30, true)?)?;
-    assert_eq!(inspected["Config"]["Image"], RUNTIME_IMAGE);
+    assert_eq!(inspected["Config"]["Image"], project.runtime_image());
     let devin = project.run(&["exec", &runtime, "devin", "acp", "--help"], 30, true)?;
     assert!(stdout(&devin).contains("Usage: devin acp"));
     let networks = inspected["NetworkSettings"]["Networks"]

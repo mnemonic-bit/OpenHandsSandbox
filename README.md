@@ -23,7 +23,7 @@ The workspace defaults to `~/openhands-workspace` and is created on first launch
 
 ## Use Devin CLI in Agent Canvas
 
-The sandbox includes Devin CLI in each Docker conversation runtime on Linux x86-64 and ARM64. No host CLI installation is needed. If upgrading a running sandbox, run `openhands-sandbox down` before `up` so conversations use the new runtime image. Conversation state is preserved.
+The sandbox includes Devin CLI in each Docker conversation runtime on Linux x86-64 and ARM64. No host CLI installation is needed. When upgrading a running sandbox, run `openhands-sandbox down` before `up`. The launcher tags the proxy, Canvas, and runtime images by their bundled build context, so changed images are rebuilt even if older versions are cached. Conversation state is preserved.
 
 1. In Canvas, open **Agents**, set **Agent** to **ACP** and **Preset** to **Custom**, then set **Command** to `devin acp`.
 2. In **Settings → Secrets**, add the credential as a global secret named `WINDSURF_API_KEY`, the environment variable [Devin CLI ACP reads](https://docs.devin.ai/cli/reference/commands#devin-acp). If the profile limits which secrets are passed to the agent, allow that secret for the Devin profile. Do not put the credential in the command. A host-side login is not copied into the conversation runtime.
