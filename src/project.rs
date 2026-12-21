@@ -408,7 +408,11 @@ impl Project {
     }
 
     pub(crate) fn wait_for_proxy(&self) -> Result<String> {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        self.wait_for_proxy_with_timeout(Duration::from_secs(30))
+    }
+
+    pub(crate) fn wait_for_proxy_with_timeout(&self, timeout: Duration) -> Result<String> {
+        let deadline = Instant::now() + timeout;
         let parent = self.service_id("parent")?;
         if !parent.is_empty() {
             loop {
@@ -492,7 +496,7 @@ impl Project {
         self.start_services()?;
         let api = self.wait_for_proxy()?;
         if self.stack == Stack::Canvas {
-            self.wait_for_canvas()?;
+            self.wait_for_canvas(Duration::from_secs(120))?;
         }
         Ok(api)
     }
@@ -536,8 +540,8 @@ impl Project {
         Ok(format!("http://127.0.0.1:{port}"))
     }
 
-    fn wait_for_canvas(&self) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(120);
+    pub(crate) fn wait_for_canvas(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
         let agent = local_http(2);
         for route in ["/ready", "/canvas/"] {
             let url = format!("{}{route}", self.url()?);

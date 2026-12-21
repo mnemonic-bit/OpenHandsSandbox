@@ -1,5 +1,6 @@
 use std::{
     env, fs,
+    io::{BufRead, BufReader, Write},
     net::TcpListener,
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
@@ -9,6 +10,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, WaitOptions, kill_process, waitpid},
+};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use uuid::Uuid;
@@ -221,6 +226,150 @@ esac
     let error = project.start_services().unwrap_err();
     assert!(error.to_string().contains("fixture runtime build failed"));
     assert_eq!(fs::read_to_string(&launches)?, launched.repeat(2));
+    Ok(())
+}
+
+#[test]
+fn proxy_readiness_timeout_reports_socket_storage_and_service_logs() -> Result<()> {
+    let root = tempdir()?;
+    let tools = root.path().join("bin");
+    fs::create_dir(&tools)?;
+    for (name, script) in [
+        (
+            "podman",
+            r#"#!/bin/sh
+case "$1" in
+    ps) echo fake-parent ;;
+    exec)
+        [ "$2 $3 $4" = "fake-parent docker version" ] || exit 2
+        echo "proxy probe ran" > "$PROBE"
+        exit 1
+        ;;
+    *) exit 2 ;;
+esac
+"#,
+        ),
+        (
+            "podman-compose",
+            r#"#!/bin/sh
+shift 5
+[ "$*" = "logs --tail 30 docker-socket-policy" ] || exit 2
+echo "test proxy log"
+echo "test proxy diagnostic" >&2
+"#,
+        ),
+    ] {
+        let path = tools.join(name);
+        fs::write(&path, script)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut project = Project::new(
+        Engine::Podman,
+        Some(root.path().join("podman.sock")),
+        root.path().join("state"),
+        "unready-proxy".into(),
+        Stack::Canvas,
+    )?;
+    let probe = root.path().join("probe");
+    project.set_env("PATH", tools.as_os_str());
+    project.set_env("PROBE", probe.as_os_str());
+    let _lock = project.locked_storage()?;
+    project.install_assets()?;
+
+    let error = project
+        .wait_for_proxy_with_timeout(Duration::ZERO)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(fs::read_to_string(probe)?.trim(), "proxy probe ran");
+    assert!(error.starts_with("The policy proxy did not become ready."));
+    assert!(error.contains(&format!("engine socket {}", project.socket.display())));
+    assert!(error.contains(&format!("project storage {}", project.storage.display())));
+    assert!(error.ends_with("test proxy log\ntest proxy diagnostic"));
+    Ok(())
+}
+
+#[test]
+fn canvas_readiness_timeout_reports_unhealthy_route() -> Result<()> {
+    let root = tempdir()?;
+    let mut project = Project::new(
+        Engine::Podman,
+        Some(root.path().join("podman.sock")),
+        root.path().join("state"),
+        "unready-canvas".into(),
+        Stack::Canvas,
+    )?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    project.set_env("OPENHANDS_PORT", listener.local_addr()?.port().to_string());
+    let server = thread::spawn(move || -> std::io::Result<Vec<String>> {
+        let mut requests = Vec::new();
+        for status in ["200 OK", "503 Service Unavailable"] {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut request = String::new();
+            let mut reader = BufReader::new(&stream);
+            reader.read_line(&mut request)?;
+            requests.push(request.trim_end().to_owned());
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header)? == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+        }
+        Ok(requests)
+    });
+
+    let error = project.wait_for_canvas(Duration::ZERO).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Agent Canvas did not become ready at {}/canvas/. Run openhands-sandbox logs.",
+            project.url()?
+        )
+    );
+    assert_eq!(
+        server.join().expect("readiness server panicked")?,
+        ["GET /ready HTTP/1.1", "GET /canvas/ HTTP/1.1"]
+    );
+    Ok(())
+}
+
+#[test]
+fn command_timeout_kills_and_reaps_child() -> Result<()> {
+    let root = tempdir()?;
+    let pid_file = root.path().join("child-pid");
+    let error = run_with_input(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"IFS= read -r line && [ "$line" = "ready" ] || exit 2
+printf '%s\n' "$$" > "$1"
+exec /bin/sleep 60"#,
+                "timeout-child",
+            ])
+            .arg(&pid_file),
+        1,
+        true,
+        Some(b"ready\n"),
+    )
+    .unwrap_err();
+
+    let pid = Pid::from_raw(fs::read_to_string(pid_file)?.trim().parse()?)
+        .context("missing child PID")?;
+    let child_status = waitpid(Some(pid), WaitOptions::NOHANG);
+    if matches!(child_status, Ok(None)) {
+        kill_process(pid, Signal::KILL)?;
+        waitpid(Some(pid), WaitOptions::empty())?;
+    }
+    assert!(
+        matches!(child_status, Err(Errno::CHILD)),
+        "{child_status:?}"
+    );
+    assert!(error.to_string().ends_with("timed out after 1 seconds"));
     Ok(())
 }
 
